@@ -1,47 +1,211 @@
-const { Timestamp } = require("mongodb");
+
 const mongoose = require("mongoose");
 const ledgerModel = require("./ledger.model.js");
 
-const accountSchema = new mongoose.Schema({
-    user: {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "user",
-        required: [true, "Account must be associated with a user."],
-        index: true,
-    },
-    accountHolder: {
-        type: String,
-        required: [true, "Account holder name is required for creating an account"],
-    },
-    status: {
-        type: String,
-        enum: {
-            values: ['ACTIVE', 'FROZEN', 'CLOSED'],
-            message: "Status can be either ACTIVE, FROZEN, CLOSED",
+const accountSchema = new mongoose.Schema(
+    {
+        // CUSTOMER = Individual customer account
+        // BANK = Central LedgerX Banking account
+        // CASH_IN_HAND = Bank's physical cash account
+        accountCategory: {
+            type: String,
+            enum: ["CUSTOMER", "BANK", "CASH_IN_HAND"],
+            default: "CUSTOMER",
+            required: true,
+            index: true,
         },
-        default: "ACTIVE"
-    },
-    currency: {
-        type: String,
-        required: [true, "Currency is required for creating an account"],
-        default: "INR"
-    },
-    accountType: {
-        type: String,
-        enum: {
-            values: ["SAVING", "CURRENT"],
-            message: "Account type can be either SAVING or CURRENT",
+
+        // Identifies unique bank-owned accounts.
+        // Example: LEDGERX_BANKING, CASH_IN_HAND
+
+        systemAccountKey: {
+            type: String,
+            enum: ["LEDGERX_BANKING", "CASH_IN_HAND"],
+            default: undefined,
         },
-        default: "SAVING",
-        required: [true, "Account type is required for creating an account"],
+
+        // Customer accounts belong to a user.
+        // Bank-owned accounts do not belong to an individual admin.
+        user: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "user",
+            required: function () {
+                return this.accountCategory === "CUSTOMER";
+            },
+            index: true,
+            default: null,
+        },
+
+        accountHolder: {
+            type: String,
+            required: [true, "Account holder name is required"],
+            trim: true,
+        },
+
+        // CREDIT = Customer deposit liability
+        // DEBIT = Asset account such as Cash-in-Hand
+        normalBalance: {
+            type: String,
+            enum: ["DEBIT", "CREDIT"],
+            default: function () {
+                return this.accountCategory === "CASH_IN_HAND"
+                    ? "DEBIT"
+                    : "CREDIT";
+            },
+            required: true,
+        },
+
+        status: {
+            type: String,
+            enum: [
+                "PENDING",
+                "ACTIVE",
+                "REJECTED",
+                "DEBIT_RESTRICTED",
+                "CLOSED",
+                "BLOCKED",
+            ],
+            default: function () {
+                return this.accountCategory === "CUSTOMER"
+                    ? "PENDING"
+                    : "ACTIVE";
+            },
+        },
+
+        previousStatus: {
+            type: String,
+            enum: [
+                "ACTIVE",
+                "DEBIT_RESTRICTED",
+            ],
+            default: null,
+        },
+        debitRestrictionSource: {
+            type: String,
+            enum: ["CUSTOMER", "ADMIN"],
+            default: null,
+        },
+        // Temporary OTP verification data for debit restriction.
+        debitRestrictionOTPHash: {
+            type: String,
+            default: null,
+            select: false,
+        },
+
+        debitRestrictionOTPExpiresAt: {
+            type: Date,
+            default: null,
+            select: false,
+        },
+
+        debitRestrictionOTPPurpose: {
+            type: String,
+            enum: ["RESTRICT", "UNRESTRICT"],
+            default: null,
+            select: false,
+        },
+
+        debitRestrictionOTPAttempts: {
+            type: Number,
+            default: 0,
+            select: false,
+        },
+
+        // OTP resend tracking
+        debitRestrictionOTPResendCount: {
+            type: Number,
+            default: 0,
+            select: false,
+        },
+
+        debitRestrictionOTPLastSentAt: {
+            type: Date,
+            default: null,
+            select: false,
+        },
+
+        reviewedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "user",
+            default: null,
+        },
+
+        reviewedAt: {
+            type: Date,
+            default: null,
+        },
+
+        adminRemark: {
+            type: String,
+            trim: true,
+            default: "",
+        },
+
+        balanceVersion: {
+            type: Number,
+            default: 0,
+        },
+
+        currency: {
+            type: String,
+            required: true,
+            default: "INR",
+        },
+
+        // Only customer accounts use SAVING or CURRENT.
+        accountType: {
+            type: String,
+            enum: ["SAVING", "CURRENT"],
+            required: function () {
+                return this.accountCategory === "CUSTOMER";
+            },
+            default: function () {
+                return this.accountCategory === "CUSTOMER"
+                    ? "SAVING"
+                    : undefined;
+            },
+        },
+
+        accountNumber: {
+            type: String,
+            unique: true,
+            sparse: true,
+        },
+
+        ifscCode: {
+            type: String,
+            required: true,
+            default: "LGRX0000001",
+        },
+
+        blockedByUser: {
+            type: Boolean,
+            default: false,
+        },
+    },
+    {
+        timestamps: true,
     }
-}, { Timestamp: true });
+);
 
-accountSchema.index({ user: 1, status: 1 });
-
-accountSchema.methods.getBalance = async function () {
-    const balanceData = await ledgerModel.aggregate([
-        { $match: { account: this._id } },
+// Existing customer account lookup
+accountSchema.index(
+    { systemAccountKey: 1 },
+    {
+        unique: true,
+        partialFilterExpression: {
+            systemAccountKey: { $type: "string" }
+        }
+    }
+);
+// Calculate balance according to account's normal balance.
+accountSchema.methods.getBalance = async function (session = null) {
+    const aggregate = ledgerModel.aggregate([
+        {
+            $match: {
+                account: this._id,
+            },
+        },
         {
             $group: {
                 _id: null,
@@ -50,47 +214,44 @@ accountSchema.methods.getBalance = async function () {
                         $cond: [
                             { $eq: ["$type", "DEBIT"] },
                             "$amount",
-                            0
-                        ]
-                    }
+                            0,
+                        ],
+                    },
                 },
                 totalCredit: {
                     $sum: {
                         $cond: [
                             { $eq: ["$type", "CREDIT"] },
                             "$amount",
-                            0
-                        ]
-                    }
-                }
-
-            }
+                            0,
+                        ],
+                    },
+                },
+            },
         },
         {
             $project: {
                 _id: 0,
-                balance: { $subtract: ["$totalCredit", "$totalDebit"] }
-            }
-        }
+                balance:
+                    this.normalBalance === "DEBIT"
+                        ? { $subtract: ["$totalDebit", "$totalCredit"] }
+                        : { $subtract: ["$totalCredit", "$totalDebit"] },
+            },
+        },
     ]);
 
-    /**
-     * Execute when user mmake it's first transaction.
-     * agar user first transaction kar raha hai to ledger empty hota hai, to ye balanceData ki value empty array hojati hai [], is liye ye condition lagate hai. 
-    */
+    if (session) {
+        aggregate.session(session);
+    }
+
+    const balanceData = await aggregate;
+
     if (balanceData.length === 0) {
         return 0;
     }
 
     return balanceData[0].balance;
-}
-
-// accountSchema.methods.getAccountHolder = async function () {
-//     // I want account holder name in account holder.
-//     const accountHolder = await mongoose.model("user").findById(this.user);
-//     return accountHolder.name;
-
-// }
+};
 
 const accountModel = mongoose.model("account", accountSchema);
 
